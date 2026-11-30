@@ -1,4 +1,4 @@
-"""第5回: 用語集と各回の要点を MCP サーバーとして公開する。
+"""第6回: 用語集と各回の要点を MCP サーバーとして公開する。
 
 使い方:
     uv run python -m app.agent --mcp --list-tools   # このサーバーが公開するツールを一覧する（APIキー不要）
@@ -26,8 +26,11 @@ server = MCPServer(
 # 第3回と同じ関数を、そのまま MCP のツールとして公開する。docstring と型ヒントが説明文になる
 server.tool()(tools.search_glossary)
 
-# TODO(第5回 演習): tools.get_lecture_summary も公開しよう（上の1行と同じ書き方）
-# 第3回で make_quiz を作った人は、それも公開できる
+# 第6回 演習: 各回の要点も公開する
+server.tool()(tools.get_lecture_summary)
+
+# 第6回 宿題（実装）: 確認問題を作るツール。範囲外の回・問題数は分かりやすいエラーを返す
+server.tool()(tools.make_quiz)
 
 
 def main() -> None:

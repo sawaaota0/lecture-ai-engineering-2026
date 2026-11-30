@@ -5,11 +5,15 @@
 """
 
 import json
+import random
 from functools import cache
 from pathlib import Path
 
+from app.config import api_error_message
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MAX_RESULTS = 3
+MAX_QUIZ_QUESTIONS = 5
 
 
 @cache
@@ -77,3 +81,83 @@ def get_lecture_summary(lecture: int) -> str:
         available = sorted(p.stem for p in (DATA_DIR / "lectures").glob("*.md"))
         return f"第{lecture}回の要点はまだありません。用意されている回: {', '.join(available)}"
     return path.read_text(encoding="utf-8")
+
+
+def make_quiz(lecture: int, num_questions: int = 1) -> str:
+    """指定した回（1始まりの整数）の用語から、確認問題と答えを作って返す。
+
+    「第2回の確認問題を出して」のように、復習用の問題を求められたときに使う。
+    lecture には回の番号、num_questions には問題数（1〜5、省略時は1）を入れる。
+    返り値の answer は採点用なので、出題するときは利用者が答えるまで見せないこと。
+    """
+    available = sorted({e["lecture"] for e in load_glossary()})
+    if lecture not in available:
+        return json.dumps(
+            {
+                "error": f"第{lecture}回の用語は用語集にありません。",
+                "available_lectures": available,
+                "hint": "available_lectures の中から回を選び直してください。",
+            },
+            ensure_ascii=False,
+        )
+    if not 1 <= num_questions <= MAX_QUIZ_QUESTIONS:
+        return json.dumps(
+            {"error": f"num_questions は 1〜{MAX_QUIZ_QUESTIONS} で指定してください（指定値: {num_questions}）。"},
+            ensure_ascii=False,
+        )
+    terms = [e for e in load_glossary() if e["lecture"] == lecture]
+    picked = random.sample(terms, min(num_questions, len(terms)))
+    return json.dumps(
+        [
+            {"question": f"「{e['term']}」の意味は？", "answer": e["definition"], "lecture": lecture}
+            for e in picked
+        ],
+        ensure_ascii=False,
+    )
+
+
+def search_materials(query: str) -> str:
+    """第1〜3回の本講義資料を検索し、関連ページの本文・タイトル・ページ番号を返す。
+
+    queryに調べたい内容を指定する。
+    """
+    from google.genai.errors import APIError
+    import sqlite3
+    from app.retrieval import search_with_neighbors
+
+    try:
+        return json.dumps({"results": search_with_neighbors(query)}, ensure_ascii=False)
+    except (ValueError, FileNotFoundError, sqlite3.Error) as e:
+        return json.dumps({"error": str(e), "results": []}, ensure_ascii=False)
+    except APIError as e:
+        return json.dumps({"error": api_error_message(e.code), "results": []}, ensure_ascii=False)
+
+
+def browse_tree(node_id: str | None = None) -> str:
+    """目次とページの先頭文を返す。ページIDを指定すると全文を返す。
+
+    最初はnode_idを省略する。続いて返されたIDを指定して目次をたどる。
+    """
+    from app.retrieval import browse_tree as browse
+
+    try:
+        return json.dumps(browse(node_id), ensure_ascii=False)
+    except (ValueError, OSError) as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+
+def search_graph(query: str) -> str:
+    """資料を検索し、前後ページ・共通用語をたどって関連ページの本文と引用情報を返す。
+
+    queryに調べたい内容を指定する。
+    """
+    import sqlite3
+    from google.genai.errors import APIError
+    from app.retrieval import search_graph as search
+
+    try:
+        return json.dumps(search(query), ensure_ascii=False)
+    except (ValueError, OSError, sqlite3.Error) as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+    except APIError as e:
+        return json.dumps({"error": api_error_message(e.code)}, ensure_ascii=False)
