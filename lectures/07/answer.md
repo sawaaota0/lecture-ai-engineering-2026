@@ -26,10 +26,21 @@
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
+- どこまで進んだか：準備まで（AWS での実施はこれから。発展1 は Gemini 版の Lambda を手元で動作確認済み）
 - やったこと：
+  - `lec07-start` を取り込み、`lec07` ブランチを用意した
+  - 発展1：`index.py` を Gemini API 呼び出しに書き換え、`lambda.tf` に Secrets Manager の権限を加えた（`lectures/07/homework/advanced1-gemini.patch`）。AWS なしの手元テスト（`local_test_gemini.py`）で、回答・会話の続き・400・404 の失敗を確かめた
+  - 発展2：エイリアス `live` を経由する構成の変更を用意した（`lectures/07/homework/advanced2-alias.patch`）。`terraform fmt -check` は通過。`terraform validate` は provider を取得できない環境だったため未実施
 - 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：
-- AI ツールを使った箇所と、自分で確かめた範囲：
+  - 動作：（未記入：AWS で実施してから書く）
+  - 公開範囲（コードから読み取った内容。実物での確認は未実施）：画面の URL（CloudFront）は誰でも開けるが、Cognito でログインしないと質問できない。API（`/chat` の POST）は API Gateway が Cognito のトークンを確かめ、トークンがなければ 401 を返す（Lambda は呼ばれない）。画面からのサインアップはできず、ログインできるのは `allowed_emails` のアドレスだけ
+  - 構成：CDN＝`aws_cloudfront_distribution`、画面ファイル＝`aws_s3_bucket`（＋アップロードする `aws_s3_object`）、認証＝`aws_cognito_user_pool`・`aws_cognito_user_pool_client`・`aws_cognito_user`、API の入口＝`aws_api_gateway_rest_api`・`aws_api_gateway_authorizer`、アプリの処理＝`aws_lambda_function.chat`（実行ロール `aws_iam_role.chat_lambda`）、回答の生成＝`aws_iam_role_policy.chat_lambda_bedrock` で許可した Bedrock、ログ＝`aws_cloudwatch_log_group.chat_lambda`（`terraform state list` での確認は未実施）
+  - 月額試算（仮の値。トークン数はログの `usage` で、単価は料金ページで確かめて書き直す）：
+    - 前提：利用者 100 人 × 1 日 10 回 × 20 日 = 20,000 回／月、1 回あたり入力 100・出力 300 トークン（仮定）
+    - 単価：Nova Lite 入力 0.06 ドル／100 万トークン、出力 0.24 ドル／100 万トークン（記憶にある値。料金ページで未確認）
+    - 推論の月額 = 20,000 ×（100 × 0.06 ＋ 300 × 0.24）／ 1,000,000 = 20,000 × 0.000078 ＝ 約 1.56 ドル
+    - Lambda・API Gateway・CloudFront・S3・CloudWatch Logs の料金は別に計算する
+- AI ツールを使った箇所と、自分で確かめた範囲：Claude Code で、発展1・発展2 の変更（patch）、手元テスト、この下書きを作った。Gemini 版の手元テストは実際に Gemini API を呼んで通した。AWS でのデプロイと動作確認は、まだ自分で行っていない
 - 気づき・疑問：
 
 ### 実装 の記録
@@ -45,11 +56,11 @@
 
 <!-- 発展1 まで進んだら書きます。API キーは書きません。 -->
 
-- 接続先と、使ったモデル：
-- API の仕様（認証・リクエストとレスポンスの形）：
-- API キーの渡し方：
-- 観測した失敗と、その原因・修正の根拠：
-- 動作の結果（Lambda のログなど）：
+- 接続先と、使ったモデル：Gemini API（`gemini-3.5-flash-lite`）
+- API の仕様（認証・リクエストとレスポンスの形）：`POST https://generativelanguage.googleapis.com/v1beta/models/<モデル>:generateContent`。認証はヘッダー `x-goog-api-key`。リクエストは `contents`（役割は `user`・`model`、本文は `parts[].text`）と `generationConfig`（`maxOutputTokens: 512`、`temperature: 0.7`、`topP: 0.9`）。回答は `candidates[0].content.parts[].text`、トークン数は `usageMetadata`、終わった理由は `finishReason`。画面とやりとりする履歴の役割は `assistant` のままにし、送るときだけ `model` に変えた
+- API キーの渡し方：AWS CLI で Secrets Manager に `simplechat/gemini-api-key` として保存する（Terraform の state に値を残さないため）。Terraform では `data "aws_secretsmanager_secret"` で ARN だけを読み、その 1 件だけの `secretsmanager:GetSecretValue` 権限を付け、ARN を環境変数 `GEMINI_API_KEY_SECRET_ARN` で渡す。`index.py` は最初の呼び出しで 1 回だけ読み、グローバル変数に入れる
+- 観測した失敗と、その原因・修正の根拠（手元テスト）：存在しないモデル名にすると 404（`models/... is not found for API version v1beta`）になり、画面には 500 を返した。原因は URL のモデル名で、接続の項目（URL・パス）の不一致にあたる。最初は HTTPError の本文が複数行でログに出ていたので、1 行にまとめて状態コードと一緒にログに書くようにした。また、会話の続きでは応答の `parts` に `thoughtSignature` が付くことを確かめた（本文は `text` だけをつなげて取り出すので、影響はない）。Lambda での失敗は（未記入：AWS で実施してから書く）
+- 動作の結果（Lambda のログなど）：手元テストで「桃太郎の話を3行で教えて」に回答が返り（`usageMetadata`：入力 9・出力 78 トークン、`finishReason: STOP`）、続けて「その話の登場人物を、名前だけ箇条書きで」にも、履歴を踏まえた回答が返った（入力 102・出力 31）。Lambda のログは（未記入：AWS で実施してから書く）
 - 元に戻した結果（発展2 に進む場合。plan の最後の行と、ログの `Using model:`）：
 
 ### 発展2 の記録

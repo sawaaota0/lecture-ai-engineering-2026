@@ -1,0 +1,186 @@
+diff --git a/simplechat/lambda/index.py b/simplechat/lambda/index.py
+index c8cc79a..626d52d 100644
+--- a/simplechat/lambda/index.py
++++ b/simplechat/lambda/index.py
+@@ -3,6 +3,8 @@ import json
+ import os
+ import boto3
+ import re  # 正規表現モジュールをインポート
++import urllib.request
++import urllib.error
+ from datetime import datetime, timedelta, timezone
+ from botocore.config import Config
+ from botocore.exceptions import ClientError
+@@ -23,6 +25,63 @@ bedrock_region = None
+ # モデルID
+ MODEL_ID = os.environ.get("MODEL_ID", "us.amazon.nova-lite-v1:0")
+ 
++# ------------------------------------------------------------
++# 発展1：接続先を Gemini API に変える
++# API キーは Secrets Manager に置き、ARN を環境変数で受け取る。
++# キーは最初の呼び出しで 1 回だけ読み、グローバル変数に入れておく。
++# ------------------------------------------------------------
++GEMINI_API_KEY_SECRET_ARN = os.environ.get("GEMINI_API_KEY_SECRET_ARN", "")
++GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
++GEMINI_TIMEOUT_SECONDS = 25  # API Gateway の上限（29 秒）より短くする
++gemini_api_key = None
++
++
++def get_gemini_api_key():
++    global gemini_api_key
++    if gemini_api_key is None:
++        secrets = boto3.client("secretsmanager", region_name=bedrock_region)
++        gemini_api_key = secrets.get_secret_value(SecretId=GEMINI_API_KEY_SECRET_ARN)["SecretString"].strip()
++    return gemini_api_key
++
++
++def invoke_gemini(messages, generation_config):
++    # 画面の役割（user / assistant）を、Gemini の役割（user / model）に変えて送る
++    contents = [
++        {"role": "model" if m["role"] == "assistant" else "user",
++         "parts": [{"text": m["content"]}]}
++        for m in messages
++    ]
++    payload = {"contents": contents, "generationConfig": generation_config}
++    print("Calling Gemini generateContent with payload:", json.dumps(payload, ensure_ascii=False))
++
++    request = urllib.request.Request(
++        GEMINI_ENDPOINT.format(model=MODEL_ID),
++        data=json.dumps(payload).encode("utf-8"),
++        headers={"Content-Type": "application/json", "x-goog-api-key": get_gemini_api_key()},
++        method="POST",
++    )
++    try:
++        with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT_SECONDS) as response:
++            response_body = json.loads(response.read())
++    except urllib.error.HTTPError as error:
++        # 本文にキーは含まれない。原因を切り分けられるよう、状態コードと本文をログに書く
++        detail = " ".join(error.read().decode("utf-8", errors="replace").split())[:1000]
++        print(f"Gemini HTTP error: {error.code} {detail}")
++        raise Exception(f"Gemini API returned HTTP {error.code}")
++
++    print("Gemini response:", json.dumps(response_body, ensure_ascii=False))
++    print("Gemini usage:", json.dumps(response_body.get("usageMetadata", {})))
++
++    candidates = response_body.get("candidates") or []
++    if not candidates:
++        raise Exception(f"No candidates from Gemini (promptFeedback={response_body.get('promptFeedback')})")
++    print("Gemini finishReason:", candidates[0].get("finishReason"))
++    parts = (candidates[0].get("content") or {}).get("parts") or []
++    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
++    if not text:
++        raise Exception("Empty response text from Gemini")
++    return text
++
+ # ------------------------------------------------------------
+ # 共有の Bedrock への切り替え
+ # 第 7 回の授業のための一時的な仕組み。最終課題などでは利用不可。
+@@ -173,52 +232,12 @@ def lambda_handler(event, context):
+             "content": message
+         })
+ 
+-        # Nova Liteモデル用のリクエストペイロードを構築
+-        # 会話履歴を含める
+-        bedrock_messages = []
+-        for msg in messages:
+-            if msg["role"] == "user":
+-                bedrock_messages.append({
+-                    "role": "user",
+-                    "content": [{"text": msg["content"]}]
+-                })
+-            elif msg["role"] == "assistant":
+-                bedrock_messages.append({
+-                    "role": "assistant",
+-                    "content": [{"text": msg["content"]}]
+-                })
+-
+-        # invoke_model用のリクエストペイロード
+-        request_payload = {
+-            "messages": bedrock_messages,
+-            "inferenceConfig": {
+-                "maxTokens": 512,
+-                "stopSequences": [],
+-                "temperature": 0.7,
+-                "topP": 0.9
+-            }
+-        }
+-
+-        # ensure_ascii=False：日本語を \uXXXX ではなく、読める文字のままログに書く
+-        print("Calling Bedrock invoke_model API with payload:", json.dumps(request_payload, ensure_ascii=False))
+-
+-        # invoke_model APIを呼び出し（自分のアカウントで使えないときは、共有の Bedrock を使う）
+-        response = invoke_bedrock(
+-            modelId=MODEL_ID,
+-            body=json.dumps(request_payload),
+-            contentType="application/json"
+-        )
+-
+-        # レスポンスを解析
+-        response_body = json.loads(response['body'].read())
+-        print("Bedrock response:", json.dumps(response_body, default=str, ensure_ascii=False))
+-
+-        # 応答の検証
+-        if not response_body.get('output') or not response_body['output'].get('message') or not response_body['output']['message'].get('content'):
+-            raise Exception("No response content from the model")
+-
+-        # アシスタントの応答を取得
+-        assistant_response = response_body['output']['message']['content'][0]['text']
++        # Gemini API を呼び出す（生成の設定は、元の Bedrock の inferenceConfig に合わせる）
++        assistant_response = invoke_gemini(messages, {
++            "maxOutputTokens": 512,
++            "temperature": 0.7,
++            "topP": 0.9
++        })
+ 
+         # アシスタントの応答を会話履歴に追加
+         messages.append({
+diff --git a/simplechat/terraform/lambda.tf b/simplechat/terraform/lambda.tf
+index 3d4e8a9..ddcf5f0 100644
+--- a/simplechat/terraform/lambda.tf
++++ b/simplechat/terraform/lambda.tf
+@@ -54,6 +54,26 @@ resource "aws_iam_role_policy" "chat_lambda_bedrock" {
+   policy = data.aws_iam_policy_document.chat_lambda_bedrock.json
+ }
+ 
++# 発展1：Gemini API のキーを置いたシークレット（AWS CLI で作成済み。Terraform では作らない）
++# data で読むのは ARN などの情報だけで、キーの値は state に入らない
++data "aws_secretsmanager_secret" "gemini_api_key" {
++  name = "simplechat/gemini-api-key"
++}
++
++# このシークレットだけを読める権限
++data "aws_iam_policy_document" "chat_lambda_gemini_secret" {
++  statement {
++    actions   = ["secretsmanager:GetSecretValue"]
++    resources = [data.aws_secretsmanager_secret.gemini_api_key.arn]
++  }
++}
++
++resource "aws_iam_role_policy" "chat_lambda_gemini_secret" {
++  name   = "gemini-api-key-read"
++  role   = aws_iam_role.chat_lambda.id
++  policy = data.aws_iam_policy_document.chat_lambda_gemini_secret.json
++}
++
+ # ロググループを Terraform で管理し、保持期間を設定する。
+ # （Lambda 任せで自動作成させると、terraform destroy 後もログが残る）
+ resource "aws_cloudwatch_log_group" "chat_lambda" {
+@@ -83,14 +103,16 @@ resource "aws_lambda_function" "chat" {
+ 
+   environment {
+     variables = {
+-      MODEL_ID                = var.model_id
+-      SHARED_BEDROCK_ROLE_ARN = var.shared_bedrock_role_arn
++      MODEL_ID                  = var.model_id
++      SHARED_BEDROCK_ROLE_ARN   = var.shared_bedrock_role_arn
++      GEMINI_API_KEY_SECRET_ARN = data.aws_secretsmanager_secret.gemini_api_key.arn
+     }
+   }
+ 
+   depends_on = [
+     aws_iam_role_policy_attachment.chat_lambda_basic,
+     aws_iam_role_policy.chat_lambda_bedrock,
++    aws_iam_role_policy.chat_lambda_gemini_secret,
+     aws_cloudwatch_log_group.chat_lambda,
+   ]
+ }
