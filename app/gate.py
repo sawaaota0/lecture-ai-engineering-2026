@@ -34,7 +34,14 @@ EXPERIMENT = "lec08-gate"
 
 # 回答の中の出典「第N回・PDF p.N」。N（回）を取り出す
 CITATION = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*\d+")
-CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回"}
+# 出典1つ分「第N回・PDF p.51, p.52」「第N回・PDF p.51-53」を丸ごと取り出し、回とページの並びに分ける（宿題・実装）
+CITATION_FULL = re.compile(
+    r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*"
+    r"(p{1,2}\.?\s*\d+(?:\s*[-–〜~]\s*\d+)?(?:\s*[,、，]\s*(?:p{1,2}\.?\s*)?\d+(?:\s*[-–〜~]\s*\d+)?(?![\d.]*\s*[回つ件個番章節年月日%]))*)"
+)
+PAGE_ITEM = re.compile(r"(\d+)(?:\s*[-–〜~]\s*(\d+))?")
+CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回",
+               "cited_pages_retrieved": "出典のページ"}
 
 # 答えを決めるもの（モデル・指示・参照データ・行動・物差し）と、run に記録する項目の対応
 CATEGORIES = {
@@ -150,6 +157,19 @@ def stage0(current: dict, baseline: dict | None) -> bool:
 
 
 # ---------------------------------------------------------------- 段階1
+def cited_pages(answer: str) -> set[tuple[int, int]]:
+    """回答に書かれた出典の (回, ページ) の集まり。例: 「第2回・PDF p.51, p.52」→ {(2, 51), (2, 52)}"""
+    pages = set()
+    for lecture, page_list in CITATION_FULL.findall(answer):
+        for start, end in PAGE_ITEM.findall(page_list):
+            first, last = int(start), int(end or start)
+            if last < first or last - first > 50:  # 逆順やありえない幅は、書かれた端のページだけを見る
+                pages |= {(int(lecture), first), (int(lecture), last)}
+            else:
+                pages |= {(int(lecture), n) for n in range(first, last + 1)}
+    return pages
+
+
 def check_answer(answer: str, called: list[str], search_errors: list[str], expect_lecture: int,
                  retrieved: set[tuple[int, int]]) -> dict:
     """ルールで判定する。どれも LLM を呼ばずに決まる。
@@ -157,12 +177,15 @@ def check_answer(answer: str, called: list[str], search_errors: list[str], expec
     retrieved は、検索で取得したページの (回, ページ) の集まり。例: {(2, 51), (2, 52)}
     """
     cited = {int(n) for n in CITATION.findall(answer)}
-    # TODO(第8回 宿題・実装): 回答に書いたページが retrieved に含まれるかを確かめるルールを足そう
+    # 回答に書いたページが、すべて検索で取得したページに含まれるか（検索していないページを出典にしていないか）
+    # 出典が1つもないときは「出典」のルールで落ちるので、ここでは二重に落とさない
+    pages = cited_pages(answer)
     return {
         "citation": bool(cited),
         "searched": "search_materials" in called,
         "no_search_error": not search_errors,
         "expected_lecture": expect_lecture in cited,
+        "cited_pages_retrieved": pages <= retrieved,
     }
 
 
@@ -247,6 +270,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
         "pass_rate": statistics.mean(r["passed"] for r in flat),
         "citation_rate": rate("citation"),
         "expected_lecture_rate": rate("expected_lecture"),
+        "cited_pages_retrieved_rate": rate("cited_pages_retrieved"),
         "search_error_rate": 1 - rate("no_search_error"),
         "requests_per_question": per_question("requests"),
         "searches_per_question": per_question("searches"),
