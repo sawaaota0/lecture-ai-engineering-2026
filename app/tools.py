@@ -5,6 +5,8 @@
 """
 
 import json
+import random
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 
@@ -77,3 +79,50 @@ def get_lecture_summary(lecture: int) -> str:
         available = sorted(p.stem for p in (DATA_DIR / "lectures").glob("*.md"))
         return f"第{lecture}回の要点はまだありません。用意されている回: {', '.join(available)}"
     return path.read_text(encoding="utf-8")
+
+
+def make_quiz(lecture: int) -> str:
+    """指定した回（1始まりの整数）の用語から確認問題を1問作り、問題と答えをJSONで返す。
+
+    利用者が「確認問題を出して」「クイズを出して」「理解度をチェックしたい」のように
+    問題を求めたときに使う。返した answer は、利用者が答えるまで見せないこと。
+    用語の説明を聞かれただけのときは使わず、search_glossary を使う。
+    """
+    candidates = [e for e in load_glossary() if e["lecture"] == lecture]
+    if not candidates:
+        available = sorted({e["lecture"] for e in load_glossary()})
+        return f"第{lecture}回の用語は用語集にありません。用語がある回: {available}"
+    entry = random.choice(candidates)
+    return json.dumps(
+        {
+            "lecture": lecture,
+            "question": f"「{entry['term']}」の意味は？",
+            "answer": entry["definition"],
+            "term": entry["term"],
+        },
+        ensure_ascii=False,
+    )
+
+
+# 第3回 宿題（実装）: 学習の記録を保存する先。テストでは一時ディレクトリに差し替える
+LOG_DIR = DATA_DIR.parent / "learning_log"
+
+
+def save_learning_log(topic: str, notes: str) -> str:
+    """今日の学習の記録を learning_log/ にMarkdownで追記保存する。
+
+    利用者が「今日の学習を記録して」「メモを保存して」のように、記録・保存を
+    はっきり頼んだときだけ使う。topic には学んだテーマを短く（例: "LoRAとQLoRA"）、
+    notes には利用者が学んだこと・疑問点を箇条書きでまとめて入れる。
+    ファイルに書き込むツールなので、実行の前に利用者の確認が入る。
+    """
+    topic = " ".join(topic.split())
+    if not topic or not notes.strip():
+        return "topic と notes の両方を指定してください。"
+    now = datetime.now()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # ファイル名はモデルの入力からは作らない（パスの細工を防ぐため、日付だけで決める）
+    path = LOG_DIR / f"{now:%Y-%m-%d}.md"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"## {now:%H:%M} {topic}\n\n{notes.strip()}\n\n")
+    return f"{path.name} に「{topic}」の記録を保存しました。"
